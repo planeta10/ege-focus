@@ -60,8 +60,8 @@ function dedupe(key: string, fn: () => Promise<void>): Promise<void> {
 
 // ============================================================
 // ОЧЕРЕДЬ СЕССИЙ: АБСОЛЮТНЫЙ total + подтверждённый sent.
-// delta = total - sent, поэтому повтор одного и того же total даёт 0.
-// Запись НЕ удаляется, пока сессия не финализирована и всё не подтверждено.
+// delta = total - sent → повтор одного и того же total даёт 0.
+// Запись удаляется ТОЛЬКО когда final && sent >= total.
 // ============================================================
 const PENDING_KEY = 'ege-focus-sessions-v5';
 export type PendingItem = {
@@ -113,7 +113,7 @@ export function getPendingFor(userId: string): PendingItem[] {
   return readPending().filter((p) => p.userId === userId);
 }
 
-/** Сколько секунд ещё НЕ подтверждено сервером — единственная величина для UI. */
+/** Неподтверждённое время — единственная величина для UI. */
 export function pendingSecondsFor(userId: string): number {
   return getPendingFor(userId).reduce((a, p) => a + Math.max(0, p.total - p.sent), 0);
 }
@@ -252,10 +252,8 @@ export const useStore = create<StoreState>()(
         set({ squad: null, user: { ...user, squad_id: null }, leaderboard: [], weekBoard: [], bans: [] });
       },
 
-      // ============================================================
       // Принимаем АБСОЛЮТНЫЙ total, шлём только разницу.
       // Повтор того же total → delta = 0 → запрос не уходит.
-      // ============================================================
       syncTime: async (sessionKey, totalSeconds, final = false) => {
         const { user, token } = get();
         if (!user || !token || !sessionKey) return false;

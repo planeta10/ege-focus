@@ -35,7 +35,6 @@ const HEARTBEAT_MS = 15_000;
 
 type TabItem = { id: View; icon: typeof Clock; label: string };
 
-// Таб-бар с «жидкой» плашкой
 function TabBar({ tabs, view, onChange }: { tabs: TabItem[]; view: View; onChange: (v: View) => void }) {
   const navRef = useRef<HTMLElement>(null);
   const btnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
@@ -120,16 +119,7 @@ export default function App() {
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => T.subscribe(setSnap), []);
-    // Вернулись на вкладку — сразу досылаем накопленное
-  useEffect(() => {
-    const onVisible = () => { if (document.visibilityState === 'visible') flushPendingChunks(); };
-    document.addEventListener('visibilitychange', onVisible);
-    window.addEventListener('focus', onVisible);
-    return () => {
-      document.removeEventListener('visibilitychange', onVisible);
-      window.removeEventListener('focus', onVisible);
-    };
-  }, []);
+
   // КАЖДУЮ СЕКУНДУ: полное время пишется в localStorage и в очередь сессий.
   // Очередь хранит АБСОЛЮТНЫЙ total, поэтому повторная фиксация идемпотентна.
   useEffect(() => {
@@ -206,7 +196,7 @@ export default function App() {
     return st;
   }, [user?.id, syncTime]);
 
-  // Автосохранение раз в 5 минут: смотрим на неподтверждённый остаток в очереди
+  // Автосохранение каждые 5 минут: смотрим на неподтверждённый остаток в очереди
   useEffect(() => {
     if (user && isRunning && unsynced >= AUTOSAVE_EVERY) commitAndSend(false);
   }, [unsynced, isRunning, user?.id]);
@@ -219,24 +209,12 @@ export default function App() {
     return () => { clearInterval(id); document.removeEventListener('visibilitychange', onVis); };
   }, []);
 
-    // Уход со страницы: только фиксируем абсолютное время локально.
-  // Отправкой займётся flushPendingChunks при возврате — он знает ответ сервера
-  // и не создаёт повторных чанков.
   useEffect(() => {
-    if (!user) return;
-    const persistOnly = () => {
-      T.tick();
-      const s = T.getSnapshot();
-      if (s.sessionKey) queuePendingChunk(user.id, s.sessionKey, T.elapsedSeconds(s), false);
-    };
-    const onVis = () => { if (document.visibilityState === 'hidden') persistOnly(); };
-    window.addEventListener('pagehide', persistOnly);
-    document.addEventListener('visibilitychange', onVis);
-    return () => {
-      window.removeEventListener('pagehide', persistOnly);
-      document.removeEventListener('visibilitychange', onVis);
-    };
-  }, [user?.id]);
+    if (!user || !token) return;
+    flushPendingChunks();
+    if (user.squad_id) fetchLeaderboard();
+    fetchStats();
+  }, [user?.id, user?.squad_id, token]);
 
   useEffect(() => {
     if (!user) return;
@@ -252,7 +230,7 @@ export default function App() {
     return () => { clearInterval(id); document.removeEventListener('visibilitychange', onVis); };
   }, [view, user?.id, user?.squad_id, isAdmin, fetchLeaderboard, fetchWeekLeaderboard, fetchBans, fetchStats, fetchSessions]);
 
-      // Уход со страницы: только фиксируем абсолютное время локально, без сети.
+  // Уход со страницы: только фиксируем абсолютное время локально, без сети.
   // Отправкой займётся flushPendingChunks при возврате — он знает ответ сервера
   // и не создаёт повторных чанков.
   useEffect(() => {
@@ -321,11 +299,9 @@ export default function App() {
 
   const focusingCount = liveBoard.filter(r => r.live).length;
 
-  // Суммарное время сквада (серверные данные)
   const squadToday = useMemo(() => weekBoard.reduce((a, e) => a + e.today_seconds, 0), [weekBoard]);
   const squadWeek = useMemo(() => weekBoard.reduce((a, e) => a + e.week_seconds, 0), [weekBoard]);
 
-  // --- ЭКРАН ВХОДА / РЕГИСТРАЦИИ ---
   if (!user || !token) {
     const canSubmit = authMode === 'register'
       ? username.trim().length >= 3 && displayName.trim().length >= 1 && password.length >= 8
@@ -341,7 +317,6 @@ export default function App() {
             </p>
           </div>
 
-          {/* Переключатель Вход / Регистрация */}
           <div className="glass-inset rounded-full p-1 flex">
             {(['login', 'register'] as const).map(m => (
               <button key={m} onClick={() => { setAuthMode(m); }}
@@ -390,7 +365,6 @@ export default function App() {
     );
   }
 
-  // --- ЭКРАН СКВАДА (если нет сквада) ---
   if (!squad) {
     return (
       <div className="app-shell min-h-dvh flex items-center justify-center p-6">
@@ -427,10 +401,8 @@ export default function App() {
     { id: 'stats', icon: BarChart3, label: 'Профиль' },
   ];
 
-  // --- ГЛАВНЫЙ ЭКРАН ---
   return (
     <div className="app-shell min-h-dvh text-white flex flex-col items-center p-4 sm:p-6 pb-32 selection:bg-indigo-100">
-      {/* Header */}
       <motion.header initial={{ y: -20, opacity: 0 }} animate={{ y: 0, opacity: 1 }} className="app-header w-full max-w-md flex justify-between items-center gap-3 pt-2 z-10">
         <div className="flex items-center gap-3 min-w-0">
           <div className={twMerge("w-10 h-10 shrink-0 rounded-full flex items-center justify-center text-sm font-bold text-stone-800 ring-1 ring-white/40", user.avatar_color)}>
@@ -454,7 +426,6 @@ export default function App() {
         </div>
       </motion.header>
 
-      {/* Squad Info Bar */}
       <div className="w-full max-w-md mt-4 mb-2 shrink-0">
         <div className="glass rounded-3xl p-4 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
@@ -501,7 +472,6 @@ export default function App() {
         </div>
       )}
 
-      {/* Main Content */}
       <main className="app-main w-full max-w-md flex-1 flex flex-col">
         <AnimatePresence mode="wait">
           {view === 'timer' && (
@@ -536,7 +506,6 @@ export default function App() {
                 {lastSyncAt ? `обновлено ${new Date(lastSyncAt).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}` : 'Загружаем…'}
               </p>
 
-              {/* Общее время сквада */}
               <div className="glass rounded-3xl p-4 mb-3 flex items-stretch gap-3">
                 <div className="flex-1 text-center min-w-0">
                   <p className="text-[11px] text-white/45 mb-1">Сквад сегодня</p>
@@ -549,7 +518,6 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Переключатель рейтингов */}
               <div className="glass-inset rounded-full p-1 flex mb-4">
                 {([['focus', 'Регулярность'], ['time', 'Время сегодня']] as const).map(([id, label]) => (
                   <button key={id} onClick={() => setSquadTab(id)}
@@ -612,7 +580,6 @@ export default function App() {
                                 )}
                               </div>
                             </div>
-                            {/* Неделя: точки активных дней + прогресс КУ */}
                             <div className="mt-3 flex items-center gap-3">
                               <div className="flex gap-1.5 shrink-0" title={`${entry.active_days} из 7 дней`}>
                                 {Array.from({ length: 7 }).map((_, di) => (

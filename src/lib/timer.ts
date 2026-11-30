@@ -1,10 +1,6 @@
 // ЕДИНЫЙ источник правды о времени.
-//
-// ИНВАРИАНТЫ:
-// 1. totalSeconds монотонно растёт, никогда не уменьшается в рамках сессии.
-// 2. После КАЖДОГО capture startedAt = now, base = total — иначе reload задвоит время.
-// 3. capture возвращает АБСОЛЮТНЫЙ total (не прирост). Прирост считает стор.
-// 4. Финализация обнуляет таймер и ключ: следующий старт = новая сессия.
+// totalSeconds монотонно растёт. После capture(final=true) таймер обнуляется.
+// capture возвращает АБСОЛЮТНЫЙ total — прирост считает стор.
 
 export interface TimerSnapshot {
   sessionKey: string | null;
@@ -44,8 +40,7 @@ function sanitize(p: any): TimerSnapshot {
   const s = fresh();
   s.sessionKey = typeof p.sessionKey === 'string' && p.sessionKey.length >= 8 ? p.sessionKey : null;
   s.isRunning = !!p.isRunning;
-  s.startedAt = typeof p.startedAt === 'number' && p.startedAt > 0 && p.startedAt <= nowMs() + 60_000
-    ? p.startedAt : null;
+  s.startedAt = typeof p.startedAt === 'number' && p.startedAt > 0 && p.startedAt <= nowMs() + 60_000 ? p.startedAt : null;
   s.baseSeconds = clamp(p.baseSeconds ?? p.accumulated ?? p.seconds ?? 0);
   s.totalSeconds = Math.max(clamp(p.totalSeconds ?? 0), s.baseSeconds);
   s.baseSeconds = Math.min(s.baseSeconds, s.totalSeconds);
@@ -83,8 +78,7 @@ export function elapsedSeconds(s: TimerSnapshot = state): number {
 }
 
 function newKey(): string {
-  const rnd = globalThis.crypto?.randomUUID?.()
-    ?? `${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
+  const rnd = globalThis.crypto?.randomUUID?.() ?? `${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
   return `s-${nowMs().toString(36)}-${rnd}`.slice(0, 64);
 }
 
@@ -120,7 +114,7 @@ export interface SessionState { sessionKey: string; total: number; final: boolea
 
 /**
  * Зафиксировать состояние сессии для отправки.
- * Возвращает АБСОЛЮТНЫЙ total — стор сам вычтет уже подтверждённое.
+ * Возвращает АБСОЛЮТНЫЙ total — стор сам вычтет подтверждённое.
  */
 export function capture(final = false): SessionState | null {
   const s = { ...state };
@@ -137,7 +131,7 @@ export function capture(final = false): SessionState | null {
     return { sessionKey: key, total, final: true };
   }
 
-  // КРИТИЧНО: перезапускаем отрезок, иначе время посчитается дважды
+  // Перезапускаем отрезок, иначе время посчитается дважды при reload
   s.totalSeconds = total;
   s.baseSeconds = total;
   if (s.isRunning) s.startedAt = nowMs();
