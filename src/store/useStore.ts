@@ -8,6 +8,7 @@ interface LeaderboardEntry extends Profile { total_seconds: number; }
 export interface WeekLeaderboardEntry extends Profile {
   week_seconds: number; today_seconds: number;
   active_days: number; sessions_count: number; focus_score: number;
+  active_dates: string[];   // ← реальные даты 'YYYY-MM-DD'
 }
 interface BannedUser { id: string; name: string; username: string; avatar_color: string; }
 interface UserStats { total_seconds: number; today_seconds: number; week_seconds: number; sessions_count: number; }
@@ -32,7 +33,6 @@ interface StoreState {
   createSquad: (name: string) => Promise<void>;
   joinSquad: (code: string) => Promise<void>;
   leaveSquad: () => Promise<void>;
-  /** Передать АБСОЛЮТНОЕ время сессии. На сервер уходит только разница с подтверждённым. */
   syncTime: (sessionKey: string, totalSeconds: number, final?: boolean) => Promise<boolean>;
   fetchLeaderboard: () => Promise<void>;
   fetchWeekLeaderboard: () => Promise<void>;
@@ -59,7 +59,7 @@ function dedupe(key: string, fn: () => Promise<void>): Promise<void> {
 }
 
 // ============================================================
-// ОЧЕРЕДЬ СЕССИЙ: АБСОЛЮТНЫЙ total + подтверждённый sent.
+// ОЧЕРЕДЬ: АБСОЛЮТНЫЙ total + подтверждённый sent.
 // delta = total - sent → повтор одного и того же total даёт 0.
 // Запись удаляется ТОЛЬКО когда final && sent >= total.
 // ============================================================
@@ -93,7 +93,6 @@ function writePending(items: PendingItem[]) {
   } catch {}
 }
 
-/** Зафиксировать ПОЛНОЕ время сессии. Идемпотентно. */
 export function queuePendingChunk(userId: string, sessionKey: string, totalSeconds: number, final: boolean) {
   if (!userId || !sessionKey) return;
   const items = readPending();
@@ -113,12 +112,10 @@ export function getPendingFor(userId: string): PendingItem[] {
   return readPending().filter((p) => p.userId === userId);
 }
 
-/** Неподтверждённое время — единственная величина для UI. */
 export function pendingSecondsFor(userId: string): number {
   return getPendingFor(userId).reduce((a, p) => a + Math.max(0, p.total - p.sent), 0);
 }
 
-/** Полное локальное время по всем известным сессиям. */
 export function localTotalFor(userId: string): number {
   return getPendingFor(userId).reduce((a, p) => a + p.total, 0);
 }
@@ -129,7 +126,6 @@ function markSent(userId: string, sessionKey: string, serverTotal: number, final
   if (!ex) return;
   ex.sent = Math.max(ex.sent, Math.min(ex.total, Math.floor(serverTotal)));
   ex.final = ex.final || final;
-  // Удаляем ТОЛЬКО когда сессия закрыта И всё подтверждено.
   if (ex.final && ex.sent >= ex.total) {
     writePending(items.filter((p) => !(p.userId === userId && p.sessionKey === sessionKey)));
   } else {
@@ -141,7 +137,7 @@ function dropSessionByKey(userId: string, sessionKey: string) {
   writePending(readPending().filter((p) => !(p.userId === userId && p.sessionKey === sessionKey)));
 }
 
-// ---------- Токен сессии: sessionStorage ----------
+// ---------- Токен: sessionStorage ----------
 const TOKEN_KEY = 'ege-focus-token';
 function readToken(): string | null {
   try { return sessionStorage.getItem(TOKEN_KEY); } catch { return null; }
@@ -252,8 +248,6 @@ export const useStore = create<StoreState>()(
         set({ squad: null, user: { ...user, squad_id: null }, leaderboard: [], weekBoard: [], bans: [] });
       },
 
-      // Принимаем АБСОЛЮТНЫЙ total, шлём только разницу.
-      // Повтор того же total → delta = 0 → запрос не уходит.
       syncTime: async (sessionKey, totalSeconds, final = false) => {
         const { user, token } = get();
         if (!user || !token || !sessionKey) return false;
@@ -340,6 +334,7 @@ export const useStore = create<StoreState>()(
             week_seconds: num(i.week_seconds), today_seconds: num(i.today_seconds),
             active_days: num(i.active_days), sessions_count: num(i.sessions_count),
             focus_score: num(i.focus_score),
+            active_dates: Array.isArray(i.active_dates) ? i.active_dates.map(String) : [],
           })) });
         } catch (e) { set({ syncError: friendlyNetworkError(e) }); }
       }),

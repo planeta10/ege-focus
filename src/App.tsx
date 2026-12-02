@@ -95,6 +95,25 @@ function TabBar({ tabs, view, onChange }: { tabs: TabItem[]; view: View; onChang
     </nav>
   );
 }
+// Дни текущей недели (Пн–Вс), независимо от того, какой сегодня день
+function currentWeekDays(): string[] {
+  const out: string[] = [];
+  const now = new Date();
+  const day = now.getDay(); // 0=Вс, 1=Пн ... 6=Сб
+  // Вычисляем смещение до понедельника: если Вс(0), то -6, иначе -(day-1)
+  const diff = day === 0 ? -6 : 1 - day;
+  const monday = new Date(now);
+  monday.setDate(now.getDate() + diff);
+  
+  for (let i = 0; i < 7; i++) {
+    const d = new Date(monday);
+    d.setDate(monday.getDate() + i);
+    out.push(d.toISOString().slice(0, 10));
+  }
+  return out;
+}
+
+const DAY_LABELS = ['пн', 'вт', 'ср', 'чт', 'пт', 'сб', 'вс'];
 
 export default function App() {
   const {
@@ -121,7 +140,6 @@ export default function App() {
   useEffect(() => T.subscribe(setSnap), []);
 
   // КАЖДУЮ СЕКУНДУ: полное время пишется в localStorage и в очередь сессий.
-  // Очередь хранит АБСОЛЮТНЫЙ total, поэтому повторная фиксация идемпотентна.
   useEffect(() => {
     const beat = () => {
       T.tick();
@@ -147,7 +165,6 @@ export default function App() {
   const isAdmin = !!(user && squad && squad.created_by === user.id);
 
   // Единственный источник «неподтверждённого» времени — очередь (total - sent).
-  // Сложение с (seconds - committed) убрано: именно оно давало двойной счёт.
   const unsynced = user ? pendingSecondsFor(user.id) : 0;
   const localTotal = user ? localTotalFor(user.id) : 0;
   const shownToday = (stats?.today_seconds ?? 0) + unsynced;
@@ -185,7 +202,6 @@ export default function App() {
     return () => clearInterval(id);
   }, [user?.squad_id, broadcast]);
 
-  // Фиксируем АБСОЛЮТНЫЙ total сессии и отправляем. Стор сам вычтет подтверждённое.
   const commitAndSend = useCallback((final = false) => {
     if (!user) return null;
     T.tick();
@@ -196,7 +212,7 @@ export default function App() {
     return st;
   }, [user?.id, syncTime]);
 
-  // Автосохранение каждые 5 минут: смотрим на неподтверждённый остаток в очереди
+  // Автосохранение каждые 5 минут
   useEffect(() => {
     if (user && isRunning && unsynced >= AUTOSAVE_EVERY) commitAndSend(false);
   }, [unsynced, isRunning, user?.id]);
@@ -230,9 +246,7 @@ export default function App() {
     return () => { clearInterval(id); document.removeEventListener('visibilitychange', onVis); };
   }, [view, user?.id, user?.squad_id, isAdmin, fetchLeaderboard, fetchWeekLeaderboard, fetchBans, fetchStats, fetchSessions]);
 
-  // Уход со страницы: только фиксируем абсолютное время локально, без сети.
-  // Отправкой займётся flushPendingChunks при возврате — он знает ответ сервера
-  // и не создаёт повторных чанков.
+  // Уход со страницы: только локальная фиксация, без сети
   useEffect(() => {
     if (!user) return;
     const persistOnly = () => {
@@ -249,7 +263,7 @@ export default function App() {
     };
   }, [user?.id]);
 
-  // Вернулись на вкладку — сразу досылаем накопленное
+  // Возврат на вкладку — мгновенная досылка
   useEffect(() => {
     const onVisible = () => { if (document.visibilityState === 'visible') flushPendingChunks(); };
     document.addEventListener('visibilitychange', onVisible);
@@ -260,7 +274,6 @@ export default function App() {
     };
   }, []);
 
-  // Одна кнопка: старт / стоп. Остановка сохраняет сессию и обнуляет таймер.
   const handleToggle = () => {
     if (isRunning) {
       const total = Math.floor(T.elapsedSeconds());
@@ -285,22 +298,18 @@ export default function App() {
       const mine = entry.id === user?.id;
       const running = mine ? isRunning : fresh && !!peer!.isRunning;
       let extra = 0;
-      if (mine) {
-        extra = unsynced;
-      } else if (running) {
-        extra = Math.floor(liveSeconds(peer, now));
-      } else if (peer && finishedVisible(peer, now)) {
-        extra = Math.floor(liveSeconds(peer, now));
-      }
+      if (mine) extra = unsynced;
+      else if (running) extra = Math.floor(liveSeconds(peer, now));
+      else if (peer && finishedVisible(peer, now)) extra = Math.floor(liveSeconds(peer, now));
       return { ...entry, live: running, shown: entry.total_seconds + extra, extra };
     });
     return rows.sort((a, b) => b.shown - a.shown);
   }, [leaderboard, peers, now, unsynced, isRunning, user?.id]);
 
   const focusingCount = liveBoard.filter(r => r.live).length;
-
   const squadToday = useMemo(() => weekBoard.reduce((a, e) => a + e.today_seconds, 0), [weekBoard]);
   const squadWeek = useMemo(() => weekBoard.reduce((a, e) => a + e.week_seconds, 0), [weekBoard]);
+  const days7 = useMemo(() => currentWeekDays(), [now]);
 
   if (!user || !token) {
     const canSubmit = authMode === 'register'
@@ -316,7 +325,6 @@ export default function App() {
               {authMode === 'register' ? 'Создай аккаунт с паролем' : 'Войди в свой аккаунт'}
             </p>
           </div>
-
           <div className="glass-inset rounded-full p-1 flex">
             {(['login', 'register'] as const).map(m => (
               <button key={m} onClick={() => { setAuthMode(m); }}
@@ -325,24 +333,18 @@ export default function App() {
               </button>
             ))}
           </div>
-
           <div className="space-y-3">
-            <input value={username} onChange={e => setUsername(e.target.value)} placeholder="@durov"
-              autoComplete="username" className="glass-input font-mono" />
+            <input value={username} onChange={e => setUsername(e.target.value)} placeholder="@durov" autoComplete="username" className="glass-input font-mono" />
             {authMode === 'register' && (
-              <input value={displayName} onChange={e => setDisplayName(e.target.value)} placeholder="Как тебя зовут?"
-                autoComplete="name" className="glass-input" />
+              <input value={displayName} onChange={e => setDisplayName(e.target.value)} placeholder="Как тебя зовут?" autoComplete="name" className="glass-input" />
             )}
             <div className="relative">
-              <input
-                value={password}
-                onChange={e => setPassword(e.target.value)}
+              <input value={password} onChange={e => setPassword(e.target.value)}
                 onKeyDown={e => { if (e.key === 'Enter' && canSubmit && !isLoading) submitAuth(); }}
                 type={showPassword ? 'text' : 'password'}
                 placeholder={authMode === 'register' ? 'Пароль (минимум 8 символов)' : 'Пароль'}
                 autoComplete={authMode === 'register' ? 'new-password' : 'current-password'}
-                className="glass-input w-full pr-11"
-              />
+                className="glass-input w-full pr-11" />
               <button type="button" onClick={() => setShowPassword(v => !v)} tabIndex={-1}
                 className="absolute right-3 top-1/2 -translate-y-1/2 text-white/40 hover:text-white/70 transition-colors"
                 title={showPassword ? 'Скрыть пароль' : 'Показать пароль'}>
@@ -537,7 +539,7 @@ export default function App() {
               {squadTab === 'focus' ? (
                 <>
                   <p className="text-[11px] text-white/40 px-1 mb-3 leading-snug">
-                    Коэффициент успеваемости (0–100) за последние 7 дней: важнее заниматься понемногу каждый день, чем один раз много. День засчитывается от 20 минут.
+                    Коэффициент успеваемости (0–100) за последние 7 дней (скользящее окно): важнее заниматься понемногу каждый день, чем один раз много. День засчитывается от 20 минут.
                   </p>
                   {weekBoard.length === 0 ? (
                     <div className="flex flex-col items-center justify-center py-12 text-white/40">
@@ -549,6 +551,7 @@ export default function App() {
                       {weekBoard.map((entry, i) => {
                         const mine = entry.id === user.id;
                         const score = Math.max(0, Math.min(100, entry.focus_score));
+                        const activeSet = new Set(entry.active_dates);
                         return (
                           <motion.div layout key={entry.id} initial={{ opacity: 0, x: -20 }} animate={{ opacity: 1, x: 0 }} transition={{ delay: Math.min(i * 0.05, 0.3) }} className={clsx("glass-row p-4", mine && 'glass-row-me')}>
                             <div className="flex items-center justify-between gap-2">
@@ -580,11 +583,25 @@ export default function App() {
                                 )}
                               </div>
                             </div>
+                            {/* Неделя: 7 точек по реальным дням (пн–вс), пропуски видны */}
                             <div className="mt-3 flex items-center gap-3">
                               <div className="flex gap-1.5 shrink-0" title={`${entry.active_days} из 7 дней`}>
-                                {Array.from({ length: 7 }).map((_, di) => (
-                                  <span key={di} className={clsx("w-2 h-2 rounded-full transition-colors", di < entry.active_days ? 'bg-emerald-300 shadow-[0_0_6px_rgba(110,220,170,0.7)]' : 'bg-white/10')} />
-                                ))}
+                                {days7.map((d, di) => {
+  const active = activeSet.has(d);
+  const isFuture = new Date(d + 'T23:59:59') > new Date(); // День еще не наступил/не закончился
+  const dow = new Date(d + 'T12:00:00').getDay();
+  const label = DAY_LABELS[(dow + 6) % 7];
+  return (
+    <div key={d} className="flex flex-col items-center gap-1" title={`${d} (${label})`}>
+      <span className={clsx(
+        "w-2 h-2 rounded-full transition-colors", 
+        active ? 'bg-emerald-300 shadow-[0_0_6px_rgba(110,220,170,0.7)]' : 
+        isFuture ? 'bg-white/5' : 'bg-white/15' // Будущие дни почти невидимы
+      )} />
+      <span className={clsx("text-[8px]", isFuture ? 'text-white/15' : 'text-white/30')}>{label}</span>
+    </div>
+  );
+})}
                               </div>
                               <div className="flex-1 h-1.5 rounded-full bg-white/10 overflow-hidden">
                                 <motion.div initial={{ width: 0 }} animate={{ width: `${score}%` }} transition={{ duration: 0.6, ease: 'easeOut' }}
