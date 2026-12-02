@@ -586,7 +586,7 @@ export default function App() {
                             {/* Неделя: 7 точек по реальным дням (пн–вс), пропуски видны */}
                             <div className="mt-3 flex items-center gap-3">
                               <div className="flex gap-1.5 shrink-0" title={`${entry.active_days} из 7 дней`}>
-                                {days7.map((d, di) => {
+                                {days7.map((d) => {
   const active = activeSet.has(d);
   const isFuture = new Date(d + 'T23:59:59') > new Date(); // День еще не наступил/не закончился
   const dow = new Date(d + 'T12:00:00').getDay();
