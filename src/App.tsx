@@ -96,19 +96,33 @@ function TabBar({ tabs, view, onChange }: { tabs: TabItem[]; view: View; onChang
   );
 }
 // Дни текущей недели (Пн–Вс), независимо от того, какой сегодня день
+// Дни текущей недели (СТРОГО Пн–Вс)
 function currentWeekDays(): string[] {
   const out: string[] = [];
   const now = new Date();
-  const day = now.getDay(); // 0=Вс, 1=Пн ... 6=Сб
-  // Вычисляем смещение до понедельника: если Вс(0), то -6, иначе -(day-1)
-  const diff = day === 0 ? -6 : 1 - day;
-  const monday = new Date(now);
-  monday.setDate(now.getDate() + diff);
   
+  // getDay(): 0=Вс, 1=Пн, ..., 6=Сб
+  // Нам нужно найти дату ПОНЕДЕЛЬНИКА этой недели.
+  // Если сегодня Вс (0), то понедельник был 6 дней назад.
+  // Если сегодня Пн (1), то понедельник сегодня (0 дней назад).
+  // Если сегодня Вт (2), то понедельник был 1 день назад.
+  
+  const day = now.getDay();
+  const diffToMonday = day === 0 ? -6 : 1 - day;
+  
+  const monday = new Date(now);
+  monday.setDate(now.getDate() + diffToMonday);
+  // Обнуляем время, чтобы не было сдвигов из-за часовых поясов при формировании строки
+  monday.setHours(0, 0, 0, 0);
+
   for (let i = 0; i < 7; i++) {
     const d = new Date(monday);
     d.setDate(monday.getDate() + i);
-    out.push(d.toISOString().slice(0, 10));
+    // Форматируем в YYYY-MM-DD вручную, чтобы избежать сдвига UTC в toISOString
+    const year = d.getFullYear();
+    const month = String(d.getMonth() + 1).padStart(2, '0');
+    const dayNum = String(d.getDate()).padStart(2, '0');
+    out.push(`${year}-${month}-${dayNum}`);
   }
   return out;
 }
