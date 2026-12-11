@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Play, Pause, Trophy, Clock, LogOut, Users, Plus, LogIn, Copy, XCircle, BarChart3, Ban, Crown, UserCheck, Trash2, Eye, EyeOff, ShieldCheck } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from './lib/supabase';
-import { useStore, flushPendingChunks, queuePendingChunk, pendingSecondsFor, localTotalFor } from './store/useStore';
+import { useStore, flushPendingChunks, queuePendingChunk, pendingSecondsFor, pendingSecondsSince } from './store/useStore';
 import * as T from './lib/timer';
-import { connectLive, disconnectLive, publishMe, subscribeLive, liveSeconds, isFresh, finishedVisible, type LivePresence } from './lib/live';
+import { connectLive, disconnectLive, publishMe, subscribeLive, liveExtra, isFresh, type LivePeer } from './lib/live';
 import { clsx } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 import { motion, AnimatePresence, useMotionValue, useTransform, animate } from 'framer-motion';
@@ -150,6 +150,7 @@ export default function App() {
   const [showCopyTooltip, setShowCopyTooltip] = useState(false);
   const [snap, setSnap] = useState<T.TimerSnapshot>(T.getSnapshot());
   const [now, setNow] = useState(() => Date.now());
+  const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => T.subscribe(setSnap), []);
 
@@ -180,35 +181,62 @@ export default function App() {
 
   // Единственный источник «неподтверждённого» времени — очередь (total - sent).
   const unsynced = user ? pendingSecondsFor(user.id) : 0;
-  const localTotal = user ? localTotalFor(user.id) : 0;
-  const shownToday = (stats?.today_seconds ?? 0) + unsynced;
-  const shownTotal = Math.max(stats?.total_seconds ?? 0, localTotal) + unsynced;
-  const shownWeek = (stats?.week_seconds ?? 0) + unsynced;
+  // Старые неотправленные сессии (прошлых дней) больше не выдаются за «сегодня».
+  const dayStart = (() => { const d = new Date(now); d.setHours(0, 0, 0, 0); return d.getTime(); })();
+  const unsyncedToday = user ? pendingSecondsSince(user.id, dayStart) : 0;
+  const unsyncedWeek = user ? pendingSecondsSince(user.id, dayStart - 6 * 86_400_000) : 0;
+  const shownToday = (stats?.today_seconds ?? 0) + unsyncedToday;
+  const shownTotal = (stats?.total_seconds ?? 0) + unsynced;   // было max(..., localTotal) + unsynced → двойной счёт
+  const shownWeek = (stats?.week_seconds ?? 0) + unsyncedWeek;
 
-  const [peers, setPeers] = useState<Record<string, LivePresence>>({});
+  const [peers, setPeers] = useState<Record<string, LivePeer>>({});
   useEffect(() => subscribeLive(setPeers), []);
 
   useEffect(() => {
-    if (!user?.squad_id) { disconnectLive(); return; }
-    connectLive(user.squad_id, isSupabaseConfigured ? supabase : null);
+    if (!user?.squad_id || !user.id) { disconnectLive(); return; }
+    connectLive(user.squad_id, user.id, isSupabaseConfigured ? supabase : null);
     return () => { disconnectLive(); };
-  }, [user?.squad_id]);
+  }, [user?.squad_id, user?.id]);
 
-  const broadcast = useCallback((finishedSeconds?: number) => {
+  // Публикуем только факт состояния (идёт / не идёт + секунды, которых ещё нет на сервере).
+  // Раньше публиковали каждую секунду (из-за snap.updatedAt) — упирались в лимиты Realtime.
+  const broadcast = useCallback(() => {
     if (!user) return;
-    const s = T.getSnapshot();
-    const finished = typeof finishedSeconds === 'number';
     publishMe({
       userId: user.id,
       name: user.name,
-      isRunning: s.isRunning,
-      sessionSeconds: finished ? finishedSeconds! : Math.floor(T.elapsedSeconds(s)),
-      startedAt: s.startedAt,
-      justFinished: finished,
+      isRunning: T.getSnapshot().isRunning,
+      pendingSeconds: pendingSecondsSince(user.id, (() => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); })()),
     });
   }, [user?.id, user?.name]);
 
-  useEffect(() => { broadcast(); }, [snap.updatedAt, broadcast]);
+  // lastSyncAt меняется после подтверждения сервером → пиры узнают, что секунды уже в базе.
+  useEffect(() => { broadcast(); }, [snap.isRunning, snap.sessionKey, lastSyncAt, broadcast]);
+
+  // Если у пира изменилось состояние (остановился / отправил время / появился новый) — быстро обновляем сквад.
+  const prevPeers = useRef<Record<string, { running: boolean; pending: number }>>({});
+  const refetchTimer = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    const prev = prevPeers.current;
+    const next: Record<string, { running: boolean; pending: number }> = {};
+    const known = new Set(useStore.getState().leaderboard.map((e) => e.id));
+    let changed = false;
+    for (const p of Object.values(peers)) {
+      if (p.userId === user?.id) continue;
+      next[p.userId] = { running: p.isRunning, pending: p.pendingSeconds };
+      const o = prev[p.userId];
+      if (!o && !known.has(p.userId)) changed = true;
+      else if (o && ((o.running && !p.isRunning) || p.pendingSeconds + 2 < o.pending)) changed = true;
+    }
+    prevPeers.current = next;
+    if (!changed) return;
+    window.clearTimeout(refetchTimer.current);
+    refetchTimer.current = window.setTimeout(() => {
+      useStore.getState().fetchLeaderboard();
+      useStore.getState().fetchWeekLeaderboard();
+    }, 1500);
+  }, [peers, user?.id]);
+  useEffect(() => () => window.clearTimeout(refetchTimer.current), []);
 
   useEffect(() => {
     if (!user?.squad_id) return;
@@ -216,20 +244,32 @@ export default function App() {
     return () => clearInterval(id);
   }, [user?.squad_id, broadcast]);
 
-  const commitAndSend = useCallback((final = false) => {
-    if (!user) return null;
+  const commitAndSend = useCallback((final = false): Promise<boolean> => {
+    if (!user) return Promise.resolve(false);
     T.tick();
     const st = T.capture(final);
-    if (!st) return null;
+    if (!st) return Promise.resolve(false);
     queuePendingChunk(user.id, st.sessionKey, st.total, st.final);
-    syncTime(st.sessionKey, st.total, st.final);
-    return st;
+    return syncTime(st.sessionKey, st.total, st.final);
   }, [user?.id, syncTime]);
 
-  // Автосохранение каждые 5 минут
+  // Автосохранение: не чаще раза в минуту (раньше срабатывало КАЖДУЮ секунду при неудаче → шквал 400-х)
+  const lastAutosave = useRef(0);
   useEffect(() => {
-    if (user && isRunning && unsynced >= AUTOSAVE_EVERY) commitAndSend(false);
+    if (!user || !isRunning || unsynced < AUTOSAVE_EVERY) return;
+    if (Date.now() - lastAutosave.current < 60_000) return;
+    lastAutosave.current = Date.now();
+    commitAndSend(false);
   }, [unsynced, isRunning, user?.id]);
+
+  // Таймер был остановлен автоматически (страница была мертва): закрываем сессию и объясняем почему.
+  useEffect(() => {
+    if (!snap.autoStopped || snap.isRunning || !user) return;
+    const total = Math.floor(T.elapsedSeconds(snap));
+    if (total < 1) { T.discard(); return; }
+    setNotice(`Таймер остановлен: приложение было закрыто или «уснуло». Засчитано ${fmtShort(total)}, время вне приложения не считается.`);
+    commitAndSend(true);
+  }, [snap.autoStopped, snap.isRunning, user?.id]);
 
   useEffect(() => {
     T.touchAlive();
@@ -290,14 +330,21 @@ export default function App() {
 
   const handleToggle = () => {
     if (isRunning) {
-      const total = Math.floor(T.elapsedSeconds());
       T.halt();
-      const st = commitAndSend(true);
-      broadcast(st ? total : 0);
+      commitAndSend(true);
     } else {
       T.start();
-      broadcast();
     }
+    broadcast();
+  };
+
+  const handleSignOut = async () => {
+    if (user && T.getSnapshot().sessionKey) {
+      T.halt();
+      const done = commitAndSend(true);
+      await Promise.race([done, new Promise((r) => setTimeout(r, 4000))]);
+    }
+    signOut();
   };
 
   const submitAuth = () => {
@@ -310,20 +357,18 @@ export default function App() {
       const peer = peers[entry.id];
       const fresh = !!peer && isFresh(peer, now);
       const mine = entry.id === user?.id;
-      const running = mine ? isRunning : fresh && !!peer!.isRunning;
-      let extra = 0;
-      if (mine) extra = unsynced;
-      else if (running) extra = Math.floor(liveSeconds(peer, now));
-      else if (peer && finishedVisible(peer, now)) extra = Math.floor(liveSeconds(peer, now));
+      const running = mine ? isRunning : fresh && peer!.isRunning;
+      const extra = mine ? unsyncedToday : fresh ? Math.floor(liveExtra(peer, now)) : 0;
       return { ...entry, live: running, shown: entry.total_seconds + extra, extra };
     });
     return rows.sort((a, b) => b.shown - a.shown);
-  }, [leaderboard, peers, now, unsynced, isRunning, user?.id]);
+  }, [leaderboard, peers, now, unsyncedToday, isRunning, user?.id]);
 
   const focusingCount = liveBoard.filter(r => r.live).length;
   const squadToday = useMemo(() => weekBoard.reduce((a, e) => a + e.today_seconds, 0), [weekBoard]);
   const squadWeek = useMemo(() => weekBoard.reduce((a, e) => a + e.week_seconds, 0), [weekBoard]);
-  const days7 = useMemo(() => currentWeekDays(), [now]);
+  const dayKey = new Date(now).toDateString();
+  const days7 = useMemo(() => currentWeekDays(), [dayKey]);
 
   if (!user || !token) {
     const canSubmit = authMode === 'register'
@@ -405,7 +450,7 @@ export default function App() {
               <button onClick={() => joinSquad(squadCode)} className="glass-raised p-2.5 rounded-xl"><LogIn size={20} /></button>
             </div>
           </div>
-          <button onClick={signOut} className="w-full text-white/40 text-xs hover:text-white/70 py-1 transition-colors">Выйти из аккаунта</button>
+          <button onClick={handleSignOut} className="w-full text-white/40 text-xs hover:text-white/70 py-1 transition-colors">Выйти из аккаунта</button>
         </div>
       </div>
     );
@@ -436,7 +481,7 @@ export default function App() {
               {fmt(seconds)}
             </span>
           )}
-          <button onClick={signOut} className="glass-raised p-2.5 rounded-full active:scale-90 transition-transform" title="Выйти">
+          <button onClick={handleSignOut} className="glass-raised p-2.5 rounded-full active:scale-90 transition-transform" title="Выйти">
             <LogOut size={18} />
           </button>
         </div>
@@ -481,10 +526,17 @@ export default function App() {
         </button>
       </div>
 
+      {notice && (
+        <div className="msg-note w-full max-w-md mb-2 flex items-center justify-between gap-3">
+          <span>{notice}</span>
+          <button onClick={() => setNotice(null)} className="glass-raised px-2.5 py-1 rounded-lg text-[11px] shrink-0">ОК</button>
+        </div>
+      )}
+
       {syncError && (
         <div className="msg-note w-full max-w-md mb-2 flex items-center justify-between gap-3">
           <span>{syncError}</span>
-          <button onClick={() => { flushPendingChunks(); fetchLeaderboard(); }} className="glass-raised px-2.5 py-1 rounded-lg text-[11px] shrink-0">Повторить</button>
+          <button onClick={() => { flushPendingChunks(true); fetchLeaderboard(); }} className="glass-raised px-2.5 py-1 rounded-lg text-[11px] shrink-0">Повторить</button>
         </div>
       )}
 

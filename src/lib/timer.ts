@@ -9,18 +9,26 @@ export interface TimerSnapshot {
   baseSeconds: number;
   totalSeconds: number;
   updatedAt: number;
+  /** true, если таймер был остановлен автоматически (страница «умерла» при запущенном таймере). */
+  autoStopped: boolean;
 }
 
 const KEY = 'ege-focus-timer-v5';
 const LEGACY_KEYS = ['ege-focus-timer-v4', 'ege-focus-timer-v3', 'ege-focus-timer-v2'];
 const MAX_SESSION_SECONDS = 24 * 3600;
+/**
+ * Если страница не «тикала» дольше этого срока (вкладку закрыли, телефон уснул, ноутбук закрыли),
+ * время ПОСЛЕ последнего тика не засчитывается. Раньше таймер считал по часам стену,
+ * и на следующий день «появлялись» часы, которых не было.
+ */
+const STALE_MS = 10 * 60_000;
 
 type Listener = (s: TimerSnapshot) => void;
 const listeners = new Set<Listener>();
 const nowMs = () => Date.now();
 
 function fresh(): TimerSnapshot {
-  return { sessionKey: null, isRunning: false, startedAt: null, baseSeconds: 0, totalSeconds: 0, updatedAt: nowMs() };
+  return { sessionKey: null, isRunning: false, startedAt: null, baseSeconds: 0, totalSeconds: 0, updatedAt: nowMs(), autoStopped: false };
 }
 
 let state: TimerSnapshot = fresh();
@@ -47,6 +55,7 @@ function sanitize(p: any): TimerSnapshot {
   if (s.isRunning && s.startedAt == null) s.isRunning = false;
   if (!s.isRunning) s.startedAt = null;
   s.updatedAt = Number(p.updatedAt) || nowMs();
+  s.autoStopped = !!p.autoStopped && !s.isRunning;
   return s;
 }
 
@@ -63,7 +72,7 @@ function readRaw(): TimerSnapshot {
   return fresh();
 }
 
-if (typeof localStorage !== 'undefined') state = readRaw();
+if (typeof localStorage !== 'undefined') { state = readRaw(); clipIfStale(); }
 
 export function subscribe(fn: Listener): () => void {
   listeners.add(fn);
@@ -72,9 +81,26 @@ export function subscribe(fn: Listener): () => void {
 }
 export function getSnapshot(): TimerSnapshot { return { ...state }; }
 
+/** Секунды текущего «бега». Если страница давно не тикала — считаем только до последнего тика. */
+function runSeconds(s: TimerSnapshot): number {
+  if (!s.isRunning || s.startedAt == null) return 0;
+  const t = nowMs();
+  const end = t - s.updatedAt > STALE_MS ? Math.max(s.updatedAt, s.startedAt) : t;
+  return Math.max(0, (end - s.startedAt) / 1000);
+}
+
 export function elapsedSeconds(s: TimerSnapshot = state): number {
-  const run = s.isRunning && s.startedAt != null ? Math.max(0, (nowMs() - s.startedAt) / 1000) : 0;
-  return Math.min(MAX_SESSION_SECONDS, Math.max(s.totalSeconds, Math.floor(s.baseSeconds + run)));
+  return Math.min(MAX_SESSION_SECONDS, Math.max(s.totalSeconds, Math.floor(s.baseSeconds + runSeconds(s))));
+}
+
+/** Останавливает «зависший» таймер, не засчитывая время, пока страница была мертва. */
+function clipIfStale(): boolean {
+  const s = state;
+  if (!s.isRunning || s.startedAt == null) return false;
+  if (nowMs() - s.updatedAt <= STALE_MS) return false;
+  const total = elapsedSeconds(s);
+  save({ ...s, totalSeconds: total, baseSeconds: total, isRunning: false, startedAt: null, updatedAt: nowMs(), autoStopped: true });
+  return true;
 }
 
 function newKey(): string {
@@ -88,6 +114,7 @@ export function start(): void {
   if (!s.sessionKey) s.sessionKey = newKey();
   s.baseSeconds = Math.max(s.baseSeconds, s.totalSeconds);
   s.isRunning = true;
+  s.autoStopped = false;
   s.startedAt = nowMs();
   s.updatedAt = nowMs();
   save(s);
@@ -95,6 +122,7 @@ export function start(): void {
 
 /** Раз в секунду из UI: фиксируем полное время в localStorage. */
 export function tick(): void {
+  if (clipIfStale()) return;
   const total = elapsedSeconds();
   const s = { ...state };
   if (total !== s.totalSeconds) {

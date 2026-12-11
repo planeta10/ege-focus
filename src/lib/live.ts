@@ -1,25 +1,46 @@
-// Presence участников сквада. При остановке пир НЕ удаляется:
-// публикуем isRunning=false + justFinished=true и держим секунды,
-// пока сервер не подтвердит сумму (иначе строка «обнулялась»).
+// Presence участников сквада («в фокусе» в реальном времени).
+//
+// Что изменилось по сравнению со старой версией:
+//  • Свежесть пира считается по ЛОКАЛЬНОМУ времени получения (receivedAt), а не по часам отправителя:
+//    при расхождении часов даже в минуту пир считался «протухшим» и плашка не загоралась.
+//  • Публикуем не «секунды всей сессии», а pendingSeconds — секунды, которых ещё НЕТ на сервере.
+//    Раньше к серверной сумме прибавлялась вся сессия целиком → двойной счёт после автосохранения.
+//  • Канал удаляется через removeChannel(): иначе supabase-js возвращал старый, уже закрытый канал
+//    с тем же топиком, и повторное подключение к скваду молча ломалось.
+//  • Подключение/отключение сериализовано, ключ presence передаётся явно (userId).
 
 export interface LivePresence {
   userId: string;
   name?: string;
   isRunning: boolean;
-  sessionSeconds: number;
-  startedAt: number | null;
+  /** Секунды, ещё не подтверждённые сервером (включая идущую сессию) на момент публикации. */
+  pendingSeconds: number;
+  /** Время публикации по часам отправителя — только как тай-брейк, для сравнения НЕ используется. */
   at: number;
-  justFinished?: boolean;
 }
 
-type Listener = (peers: Record<string, LivePresence>) => void;
+export interface LivePeer extends LivePresence {
+  /** Когда МЫ последний раз получили новое состояние этого пира (локальные часы). */
+  receivedAt: number;
+  local?: boolean;
+}
+
+type Listener = (peers: Record<string, LivePeer>) => void;
+
+/** Если от пира нет обновлений дольше — считаем его «неактуальным» (heartbeat раз в 15 с). */
+const STALE_PEER_MS = 90_000;
+const LOCAL_TTL_MS = 45_000;
 
 const listeners = new Set<Listener>();
-let peers: Record<string, LivePresence> = {};
-let currentSquadId: string | null = null;
+let peers: Record<string, LivePeer> = {};
 let me: LivePresence | null = null;
-let realtimeChannel: any = null;
-let connecting: Promise<void> | null = null;
+
+let channel: any = null;
+let clientRef: any = null;
+let joined = false;
+let currentKey: string | null = null;
+let generation = 0;
+let teardownTail: Promise<void> = Promise.resolve();
 
 let bc: BroadcastChannel | null = null;
 try {
@@ -34,58 +55,105 @@ export function subscribeLive(fn: Listener): () => void {
   return () => { listeners.delete(fn); };
 }
 
-export const getPeers = (): Record<string, LivePresence> => ({ ...peers });
+export const getPeers = (): Record<string, LivePeer> => ({ ...peers });
 
-export function connectLive(squadId: string, client: any | null): Promise<void> {
-  if (currentSquadId === squadId && (realtimeChannel || !client)) return Promise.resolve();
-  if (connecting) return connecting;
-
-  connecting = (async () => {
-    await disconnectLive();
-    currentSquadId = squadId;
-    if (!client) return;
-    try {
-      const ch = client.channel(`squad-live-${squadId}`, {
-        config: { presence: { key: me?.userId ?? 'anon' } },
-      });
-      realtimeChannel = ch;
-      ch.on('presence', { event: 'sync' }, () => {
-        const st = ch.presenceState();
-        const next: Record<string, LivePresence> = {};
-        for (const key of Object.keys(st)) {
-          const arr = st[key] as any[];
-          const p = arr?.[arr.length - 1];
-          if (p?.userId) next[p.userId] = p as LivePresence;
-        }
-        for (const [k, v] of Object.entries(peers)) {
-          if ((v as any)._local && !next[k]) next[k] = v;
-        }
-        peers = next;
-        emit();
-      }).subscribe(async (status: string) => {
-        if (status === 'SUBSCRIBED' && me) { try { await ch.track(me); } catch {} }
-      });
-    } catch { realtimeChannel = null; }
-  })().finally(() => { connecting = null; });
-
-  return connecting;
+function pickMeta(arr: any[]): LivePresence | null {
+  let best: LivePresence | null = null;
+  for (const m of arr ?? []) {
+    if (!m?.userId) continue;
+    if (
+      !best ||
+      (m.isRunning && !best.isRunning) ||
+      (!!m.isRunning === !!best.isRunning && (m.at || 0) > (best.at || 0))
+    ) best = m as LivePresence;
+  }
+  return best;
 }
 
-export async function disconnectLive() {
-  const ch = realtimeChannel;
-  realtimeChannel = null;
-  currentSquadId = null;
-  if (ch) {
-    try { await ch.untrack(); } catch {}
-    try { ch.unsubscribe(); } catch {}
+function onSync() {
+  const ch = channel;
+  if (!ch) return;
+  const st = ch.presenceState();
+  const t = Date.now();
+  const next: Record<string, LivePeer> = {};
+  for (const key of Object.keys(st)) {
+    const m = pickMeta(st[key] as any[]);
+    if (!m) continue;
+    const prev = peers[m.userId];
+    const receivedAt = prev && !prev.local && prev.at === m.at ? prev.receivedAt : t;
+    next[m.userId] = {
+      userId: m.userId,
+      name: m.name,
+      isRunning: !!m.isRunning,
+      pendingSeconds: Math.max(0, Number((m as any).pendingSeconds) || 0),
+      at: Number(m.at) || 0,
+      receivedAt,
+    };
   }
+  for (const [k, v] of Object.entries(peers)) {
+    if (v.local && !next[k] && t - v.receivedAt < LOCAL_TTL_MS) next[k] = v;
+  }
+  peers = next;
+  emit();
+}
+
+function teardown(): Promise<void> {
+  const ch = channel;
+  const client = clientRef;
+  channel = null;
+  joined = false;
+  currentKey = null;
   peers = {};
   emit();
+  if (!ch) return teardownTail;
+  teardownTail = teardownTail.then(async () => {
+    try { await ch.untrack(); } catch {}
+    try {
+      if (client?.removeChannel) await client.removeChannel(ch);
+      else ch.unsubscribe();
+    } catch {}
+  }).catch(() => {});
+  return teardownTail;
+}
+
+export async function connectLive(squadId: string, userId: string, client: any | null): Promise<void> {
+  const key = `${squadId}:${userId}`;
+  if (currentKey === key && (channel || !client)) return;
+  const gen = ++generation;
+  await teardown();
+  await teardownTail;
+  if (gen !== generation) return;
+
+  currentKey = key;
+  clientRef = client;
+  if (!client) return;
+
+  try {
+    const ch = client.channel(`squad-live-${squadId}`, { config: { presence: { key: userId } } });
+    channel = ch;
+    ch.on('presence', { event: 'sync' }, onSync).subscribe((status: string) => {
+      if (channel !== ch || gen !== generation) return;
+      if (status === 'SUBSCRIBED') {
+        joined = true;
+        if (me) { try { Promise.resolve(ch.track(me)).catch(() => {}); } catch {} }
+      } else {
+        joined = false; // supabase-js сам переподключится и снова вызовет колбэк с SUBSCRIBED
+      }
+    });
+  } catch {
+    channel = null;
+    joined = false;
+  }
+}
+
+export async function disconnectLive(): Promise<void> {
+  generation++;
+  await teardown();
 }
 
 export function publishMe(next: Omit<LivePresence, 'at'>) {
   me = { ...next, at: Date.now() };
-  if (realtimeChannel) { try { realtimeChannel.track(me); } catch {} }
+  if (channel && joined) { try { Promise.resolve(channel.track(me)).catch(() => {}); } catch {} }
   if (bc) { try { bc.postMessage({ type: 'presence', payload: me }); } catch {} }
 }
 
@@ -93,12 +161,23 @@ if (bc) {
   bc.onmessage = (ev) => {
     const m = ev.data;
     if (m?.type === 'presence' && m.payload?.userId) {
-      peers = { ...peers, [m.payload.userId]: { ...m.payload, _local: true } as any };
+      const pl = m.payload as LivePresence;
+      peers = {
+        ...peers,
+        [pl.userId]: {
+          userId: pl.userId,
+          name: pl.name,
+          isRunning: !!pl.isRunning,
+          pendingSeconds: Math.max(0, Number(pl.pendingSeconds) || 0),
+          at: Number(pl.at) || 0,
+          receivedAt: Date.now(),
+          local: true,
+        },
+      };
       emit();
     }
     if (m?.type === 'bye' && m.userId) {
-      // Финальные секунды завершившего участника не стираем
-      if (peers[m.userId]?.justFinished) return;
+      if (!peers[m.userId]?.local) return;
       const rest = { ...peers };
       delete rest[m.userId];
       peers = rest;
@@ -113,16 +192,12 @@ if (typeof window !== 'undefined') {
   });
 }
 
-export function liveSeconds(p: LivePresence | undefined, now: number): number {
+/** Сколько секунд пир «добавил» поверх серверной суммы прямо сейчас. */
+export function liveExtra(p: LivePeer | undefined, now: number): number {
   if (!p) return 0;
-  if (p.isRunning && p.startedAt != null) {
-    return Math.max(0, p.sessionSeconds + Math.max(0, now - p.at) / 1000);
-  }
-  return Math.max(0, p.sessionSeconds);
+  const run = p.isRunning ? Math.max(0, now - p.receivedAt) / 1000 : 0;
+  return Math.max(0, p.pendingSeconds + run);
 }
 
-export const isFresh = (p: LivePresence, now: number): boolean => now - p.at < 45_000;
-
-/** Финал держим 90 с — хватает, чтобы сервер подтвердил сумму. */
-export const finishedVisible = (p: LivePresence, now: number): boolean =>
-  !!p.justFinished && now - p.at < 90_000;
+export const isFresh = (p: LivePeer, now: number): boolean =>
+  now - p.receivedAt < (p.local ? LOCAL_TTL_MS : STALE_PEER_MS);

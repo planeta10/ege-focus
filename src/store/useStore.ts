@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { supabase, friendlyNetworkError, withTimeout, retryResult } from '../lib/supabase';
+import * as T from '../lib/timer';
 
 interface Profile { id: string; username: string; name: string; avatar_color: string; squad_id: string | null; }
 interface Squad { id: string; name: string; invite_code: string; created_by: string; }
@@ -50,10 +51,20 @@ const num = (v: unknown) => Number(v) || 0;
 const MAX_SECONDS = 86400;
 
 const inflight = new Map<string, Promise<void>>();
+const rerun = new Set<string>();
+/**
+ * Склейка одинаковых запросов. Если запрос пришёл, пока предыдущий ещё летит, — после его завершения
+ * выполняем ещё один раз. Раньше второй вызов получал СТАРЫЙ промис, и после sync статистика
+ * оставалась без только что отправленных секунд («время пропало и вернулось»).
+ */
 function dedupe(key: string, fn: () => Promise<void>): Promise<void> {
   const existing = inflight.get(key);
-  if (existing) return existing;
-  const p = fn().finally(() => inflight.delete(key));
+  if (existing) { rerun.add(key); return existing; }
+  const p = (async () => {
+    try {
+      do { rerun.delete(key); await fn(); } while (rerun.has(key));
+    } finally { inflight.delete(key); rerun.delete(key); }
+  })();
   inflight.set(key, p);
   return p;
 }
@@ -67,6 +78,10 @@ const PENDING_KEY = 'ege-focus-sessions-v5';
 export type PendingItem = {
   userId: string; sessionKey: string;
   total: number; sent: number; final: boolean; at: number;
+  /** не пытаться слать раньше этого времени (бэкофф после отказа сервера) */
+  retryAt?: number;
+  /** подряд «жёстких» отказов сервера (не сеть, не авторизация) */
+  fails?: number;
 };
 
 function readPending(): PendingItem[] {
@@ -82,6 +97,8 @@ function readPending(): PendingItem[] {
         sent: Math.min(MAX_SECONDS, Math.max(0, Math.floor(Number(p.sent) || 0))),
         final: !!p.final,
         at: Number(p.at) || Date.now(),
+        retryAt: Number(p.retryAt) || undefined,
+        fails: Number(p.fails) || 0,
       }))
       .map((p) => ({ ...p, sent: Math.min(p.sent, p.total) }));
   } catch { return []; }
@@ -116,21 +133,59 @@ export function pendingSecondsFor(userId: string): number {
   return getPendingFor(userId).reduce((a, p) => a + Math.max(0, p.total - p.sent), 0);
 }
 
+/** Время старта сессии берём из ключа (s-<base36 времени>-...): поле `at` перезаписывается при каждой попытке отправки. */
+export function sessionStartMs(p: PendingItem): number {
+  const m = /^s-([0-9a-z]+)-/.exec(p.sessionKey);
+  const t = m ? parseInt(m[1], 36) : NaN;
+  return Number.isFinite(t) && t > 1_500_000_000_000 && t < 4_000_000_000_000 ? t : p.at;
+}
+
+/** Неотправленные секунды только тех сессий, что начались не раньше sinceMs («сегодня», «7 дней»). */
+export function pendingSecondsSince(userId: string, sinceMs: number): number {
+  return getPendingFor(userId)
+    .filter((p) => sessionStartMs(p) >= sinceMs)
+    .reduce((a, p) => a + Math.max(0, p.total - p.sent), 0);
+}
+
 export function localTotalFor(userId: string): number {
   return getPendingFor(userId).reduce((a, p) => a + p.total, 0);
 }
 
-function markSent(userId: string, sessionKey: string, serverTotal: number, final: boolean) {
+function markSent(userId: string, sessionKey: string, newSent: number, final: boolean) {
   const items = readPending();
   const ex = items.find((p) => p.userId === userId && p.sessionKey === sessionKey);
   if (!ex) return;
-  ex.sent = Math.max(ex.sent, Math.min(ex.total, Math.floor(serverTotal)));
+  ex.sent = Math.max(ex.sent, Math.min(ex.total, Math.floor(newSent)));
   ex.final = ex.final || final;
+  ex.fails = 0;
+  ex.retryAt = undefined;
   if (ex.final && ex.sent >= ex.total) {
     writePending(items.filter((p) => !(p.userId === userId && p.sessionKey === sessionKey)));
   } else {
     writePending(items);
   }
+}
+
+function patchPending(userId: string, sessionKey: string, patch: Partial<PendingItem>) {
+  const items = readPending();
+  const ex = items.find((p) => p.userId === userId && p.sessionKey === sessionKey);
+  if (!ex) return;
+  Object.assign(ex, patch);
+  writePending(items);
+}
+
+/**
+ * Брошенные сессии: ключ не совпадает с ключом текущего таймера, а final ещё не стоит.
+ * Такая сессия никогда не будет завершена сама и вечно «висит» открытой на сервере —
+ * отсюда TOO_MANY_SESSIONS. Помечаем их финальными, чтобы flush закрыл их на сервере.
+ */
+function reapAbandoned(userId: string, activeKey: string | null) {
+  const items = readPending();
+  let changed = false;
+  for (const p of items) {
+    if (p.userId === userId && !p.final && p.sessionKey !== activeKey) { p.final = true; changed = true; }
+  }
+  if (changed) writePending(items);
 }
 
 function dropSessionByKey(userId: string, sessionKey: string) {
@@ -152,6 +207,9 @@ function writeToken(t: string | null) {
 const syncingKeys = new Set<string>();
 let lastSquadFetch = 0;
 const AUTH_RE = /AUTH_REQUIRED/i;
+let supportsStartedAt = true;
+let lastFailure: 'auth' | 'network' | 'rejected' | 'busy' | null = null;
+const isNetworkish = (m: string) => /медленное|нет связи|abort|timeout|fetch|network|load failed|502|503|504/i.test(m);
 
 export const useStore = create<StoreState>()(
   persist(
@@ -253,38 +311,91 @@ export const useStore = create<StoreState>()(
         if (!user || !token || !sessionKey) return false;
         const total = Math.min(MAX_SECONDS, Math.max(0, Math.floor(totalSeconds)));
         const lockKey = `${user.id}:${sessionKey}`;
-        if (syncingKeys.has(lockKey)) return false;
+        // Кладём в очередь ДО проверки блокировки: иначе «стоп» во время автосохранения терял флаг final.
+        queuePendingChunk(user.id, sessionKey, total, final);
+        if (syncingKeys.has(lockKey)) { lastFailure = 'busy'; return false; }
         syncingKeys.add(lockKey);
         try {
-          queuePendingChunk(user.id, sessionKey, total, final);
           const item = getPendingFor(user.id).find((p) => p.sessionKey === sessionKey);
           if (!item) return true;
+          // БАГ был здесь: во flush приходил устаревший final=false, хотя в очереди уже стоял final=true,
+          // и сервер получал p_final=false → сессия оставалась открытой навсегда.
+          const effFinal = final || item.final;
           const delta = Math.max(0, item.total - item.sent);
-          if (delta < 1 && !final) return true;
-          if (delta < 1 && final && item.sent >= item.total) {
-            markSent(user.id, sessionKey, item.total, true);
+          if (delta < 1 && !effFinal) return true;
+          if (effFinal && item.total < 1 && item.sent < 1) {   // пустая сессия — на сервере её нет
+            dropSessionByKey(user.id, sessionKey);
             return true;
           }
-          const { data, error } = await retryResult(() =>
+          // delta=0 при final тоже отправляем: иначе сессия остаётся открытой на сервере.
+          const callRpc = (withStart: boolean) => retryResult(() =>
             supabase.rpc('sync_study_time', {
-              p_token: token, p_session_key: sessionKey, p_delta_seconds: delta, p_final: final,
+              p_token: token, p_session_key: sessionKey, p_delta_seconds: delta, p_final: effFinal,
+              // Реальное время старта сессии (из ключа): позволяет серверу принять накопленные офлайн сессии
+              ...(withStart ? { p_started_at: new Date(sessionStartMs(item)).toISOString() } : {}),
             }),
           );
-          if (error) throw new Error(error.message ?? String(error));
-          const serverTotal = num((data as any)?.total);
-          markSent(user.id, sessionKey, serverTotal, final);
-          set({ syncError: null });
+          let res = await callRpc(supportsStartedAt);
+          // Сервер ещё не обновлён (старая функция без p_started_at) — работаем по-старому
+          if (res.error && supportsStartedAt && /could not find the function|PGRST202/i.test(`${res.error.message} ${res.error.code ?? ''}`)) {
+            supportsStartedAt = false;
+            res = await callRpc(false);
+          }
+          if (res.error) throw new Error(res.error.message ?? String(res.error));
+
+          // Сервер сам режет приращение по реальному времени → верим его `accepted`, а не своему delta.
+          const r = (res.data ?? {}) as any;
+          const accepted = Number.isFinite(Number(r.accepted)) ? Math.max(0, Math.min(delta, Math.floor(Number(r.accepted)))) : delta;
+          if (r.finalized === true) dropSessionByKey(user.id, sessionKey);   // закрыто на сервере — расти уже не может
+          else markSent(user.id, sessionKey, item.sent + accepted, effFinal);
+          const lost = delta - accepted;
+          lastFailure = null;
+          // Оптимистично двигаем цифры, пока не придёт свежий ответ сервера (убирает «провал» после sync)
+          if (accepted > 0) {
+            const st = get().stats;
+            set({
+              syncError: lost >= 60 ? `Сервер засчитал ${Math.round(accepted / 60)} мин из ${Math.round(delta / 60)} мин последней сессии.` : null,
+              stats: st ? {
+                ...st,
+                total_seconds: st.total_seconds + accepted,
+                today_seconds: st.today_seconds + accepted,
+                week_seconds: st.week_seconds + accepted,
+              } : st,
+              leaderboard: get().leaderboard.map((e) => e.id === user.id ? { ...e, total_seconds: e.total_seconds + accepted } : e),
+            });
+          } else set({ syncError: lost >= 60 ? 'Сервер не принял время этой сессии (слишком большой разрыв с последней активностью).' : null });
           get().fetchStats();
           get().fetchLeaderboard();
           return true;
         } catch (e) {
           const msg = friendlyNetworkError(e);
           if (AUTH_RE.test(msg)) {
-            set({ syncError: 'Сессия входа истекла — войди заново, время сохранено на устройстве.' });
+            lastFailure = 'auth';
+            writeToken(null);
+            set({
+              token: null,
+              error: 'Сессия входа истекла — войди заново. Время сохранено на устройстве и отправится после входа.',
+              syncError: null,
+            });
           } else if (/TOO_MANY_SESSIONS/i.test(msg)) {
-            set({ syncError: 'Слишком много незавершённых сессий. Заверши текущую и попробуй снова.' });
-          } else {
+            lastFailure = 'rejected';
+            patchPending(user.id, sessionKey, { retryAt: Date.now() + 60_000 });
+            set({ syncError: 'Сервер держит слишком много незавершённых сессий. Время сохранено на устройстве и отправится автоматически, как только место освободится.' });
+          } else if (isNetworkish(msg)) {
+            lastFailure = 'network';
             set({ syncError: 'Время пока не отправилось — оно сохранено на устройстве и уйдёт автоматически.' });
+          } else {
+            // Сервер отклонил запрос (400 и т.п.). Не долбим его вечно: бэкофф, а после 5 отказов — убираем запись.
+            lastFailure = 'rejected';
+            const cur = getPendingFor(user.id).find((p) => p.sessionKey === sessionKey);
+            const fails = (cur?.fails ?? 0) + 1;
+            if (fails >= 5) {
+              dropSessionByKey(user.id, sessionKey);
+              set({ syncError: `Сервер отклонил одну из сессий (${msg.slice(0, 80)}) — она удалена с устройства.` });
+            } else {
+              patchPending(user.id, sessionKey, { fails, retryAt: Date.now() + 30_000 * fails });
+              set({ syncError: 'Время пока не отправилось — оно сохранено на устройстве и уйдёт автоматически.' });
+            }
           }
           return false;
         } finally {
@@ -420,7 +531,7 @@ export const useStore = create<StoreState>()(
 
       signOut: () => {
         const { token } = get();
-        if (token) { try { supabase.rpc('logout_user', { p_token: token }); } catch {} }
+        if (token) { Promise.resolve(supabase.rpc('logout_user', { p_token: token })).catch(() => {}); } // билдер ленивый: без then запрос НЕ уходил
         writeToken(null);
         set({
           user: null, token: null, squad: null, leaderboard: [], weekBoard: [], bans: [], stats: null, sessions: [],
@@ -436,17 +547,28 @@ export const useStore = create<StoreState>()(
 );
 
 let flushing = false;
-export async function flushPendingChunks(): Promise<void> {
+/** Активную (идущую) сессию шлём пачками не меньше этого размера; остальное — сразу. */
+const ACTIVE_MIN_DELTA = 60;
+
+export async function flushPendingChunks(force = false): Promise<void> {
   if (flushing) return;
   const { user, token, syncTime } = useStore.getState();
   if (!user || !token) return;
-  const mine = getPendingFor(user.id);
+  const activeKey = T.getSnapshot().sessionKey;
+  reapAbandoned(user.id, activeKey);
+  const now = Date.now();
+  // Сначала финальные: они закрывают сессии на сервере и освобождают лимит.
+  const mine = getPendingFor(user.id)
+    .filter((p) => force || !p.retryAt || p.retryAt <= now)
+    .filter((p) => p.final || p.sessionKey !== activeKey || p.total - p.sent >= ACTIVE_MIN_DELTA || force)
+    .sort((a, b) => Number(b.final) - Number(a.final) || a.at - b.at);
   if (mine.length === 0) return;
   flushing = true;
   try {
     for (const p of mine) {
       const ok = await syncTime(p.sessionKey, p.total, p.final);
-      if (!ok) break;
+      // Один «застрявший» элемент больше не блокирует остальные; стоп только при проблемах сети/авторизации.
+      if (!ok && (lastFailure === 'network' || lastFailure === 'auth')) break;
     }
   } finally { flushing = false; }
 }
