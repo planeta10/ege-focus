@@ -208,6 +208,11 @@ const syncingKeys = new Set<string>();
 let lastSquadFetch = 0;
 const AUTH_RE = /AUTH_REQUIRED/i;
 let supportsStartedAt = true;
+/** Информационное сообщение, которое само исчезает (не висит вечно, как раньше). */
+function flashNotice(set: (p: any) => void, get: () => any, msg: string, ms = 12_000) {
+  set({ syncError: msg });
+  setTimeout(() => { if (get().syncError === msg) set({ syncError: null }); }, ms);
+}
 let lastFailure: 'auth' | 'network' | 'rejected' | 'busy' | null = null;
 const isNetworkish = (m: string) => /медленное|нет связи|abort|timeout|fetch|network|load failed|502|503|504/i.test(m);
 
@@ -369,7 +374,7 @@ export const useStore = create<StoreState>()(
           if (accepted > 0) {
             const st = get().stats;
             set({
-              syncError: lost >= 60 ? `Сервер засчитал ${Math.round(accepted / 60)} мин из ${Math.round(delta / 60)} мин последней сессии.` : null,
+              syncError: null,
               stats: st ? {
                 ...st,
                 total_seconds: st.total_seconds + accepted,
@@ -378,7 +383,11 @@ export const useStore = create<StoreState>()(
               } : st,
               leaderboard: get().leaderboard.map((e) => e.id === user.id ? { ...e, total_seconds: e.total_seconds + accepted } : e),
             });
-          } else set({ syncError: lost >= 60 ? 'Сервер не принял время этой сессии (слишком большой разрыв с последней активностью).' : null });
+            if (lost >= 60) flashNotice(set, get, `Сервер засчитал ${Math.round(accepted / 60)} мин из ${Math.round(delta / 60)} мин последней сессии.`);
+          } else {
+            // accepted = 0 и сессия закрыта — это повторная доставка уже закрытой сессии: не ошибка, молчим.
+            set({ syncError: null });
+          }
           get().fetchStats();
           get().fetchLeaderboard();
           return true;
