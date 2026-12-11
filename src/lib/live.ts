@@ -41,6 +41,7 @@ let joined = false;
 let currentKey: string | null = null;
 let generation = 0;
 let teardownTail: Promise<void> = Promise.resolve();
+let disconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
 let bc: BroadcastChannel | null = null;
 try {
@@ -118,6 +119,7 @@ function teardown(): Promise<void> {
 
 export async function connectLive(squadId: string, userId: string, client: any | null): Promise<void> {
   const key = `${squadId}:${userId}`;
+  if (disconnectTimer) { clearTimeout(disconnectTimer); disconnectTimer = null; }
   if (currentKey === key && (channel || !client)) return;
   const gen = ++generation;
   await teardown();
@@ -147,8 +149,19 @@ export async function connectLive(squadId: string, userId: string, client: any |
 }
 
 export async function disconnectLive(): Promise<void> {
+  if (disconnectTimer) { clearTimeout(disconnectTimer); disconnectTimer = null; }
   generation++;
   await teardown();
+}
+
+/**
+ * Отложенное отключение для cleanup React-эффекта. Если за 600 мс приходит connectLive с тем же
+ * сквадом (StrictMode, быстрый ре-рендер), соединение не рвётся — нет ошибки
+ * «WebSocket is closed before the connection is established».
+ */
+export function scheduleDisconnect(delayMs = 600): void {
+  if (disconnectTimer) clearTimeout(disconnectTimer);
+  disconnectTimer = setTimeout(() => { disconnectTimer = null; void disconnectLive(); }, delayMs);
 }
 
 export function publishMe(next: Omit<LivePresence, 'at'>) {

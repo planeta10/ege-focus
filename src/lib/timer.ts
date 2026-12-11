@@ -11,6 +11,8 @@ export interface TimerSnapshot {
   updatedAt: number;
   /** true, если таймер был остановлен автоматически (страница «умерла» при запущенном таймере). */
   autoStopped: boolean;
+  /** Секунды, прошедшие по часам, пока страница была мертва. НЕ засчитаны, пока пользователь не подтвердит. */
+  gapSeconds: number;
 }
 
 const KEY = 'ege-focus-timer-v5';
@@ -28,7 +30,7 @@ const listeners = new Set<Listener>();
 const nowMs = () => Date.now();
 
 function fresh(): TimerSnapshot {
-  return { sessionKey: null, isRunning: false, startedAt: null, baseSeconds: 0, totalSeconds: 0, updatedAt: nowMs(), autoStopped: false };
+  return { sessionKey: null, isRunning: false, startedAt: null, baseSeconds: 0, totalSeconds: 0, updatedAt: nowMs(), autoStopped: false, gapSeconds: 0 };
 }
 
 let state: TimerSnapshot = fresh();
@@ -56,6 +58,7 @@ function sanitize(p: any): TimerSnapshot {
   if (!s.isRunning) s.startedAt = null;
   s.updatedAt = Number(p.updatedAt) || nowMs();
   s.autoStopped = !!p.autoStopped && !s.isRunning;
+  s.gapSeconds = s.autoStopped ? clamp(p.gapSeconds) : 0;
   return s;
 }
 
@@ -99,7 +102,9 @@ function clipIfStale(): boolean {
   if (!s.isRunning || s.startedAt == null) return false;
   if (nowMs() - s.updatedAt <= STALE_MS) return false;
   const total = elapsedSeconds(s);
-  save({ ...s, totalSeconds: total, baseSeconds: total, isRunning: false, startedAt: null, updatedAt: nowMs(), autoStopped: true });
+  const wall = Math.min(MAX_SESSION_SECONDS, Math.max(s.totalSeconds, Math.floor(s.baseSeconds + (nowMs() - s.startedAt) / 1000)));
+  const gap = Math.max(0, wall - total);
+  save({ ...s, totalSeconds: total, baseSeconds: total, isRunning: false, startedAt: null, updatedAt: nowMs(), autoStopped: true, gapSeconds: gap });
   return true;
 }
 
@@ -115,6 +120,7 @@ export function start(): void {
   s.baseSeconds = Math.max(s.baseSeconds, s.totalSeconds);
   s.isRunning = true;
   s.autoStopped = false;
+  s.gapSeconds = 0;
   s.startedAt = nowMs();
   s.updatedAt = nowMs();
   save(s);
@@ -179,6 +185,17 @@ export function halt(): void {
   s.updatedAt = nowMs();
   save(s);
 }
+
+/** Пользователь подтвердил: время «вне приложения» тоже было занятием — засчитываем. */
+export function acceptGap(): void {
+  const s = { ...state };
+  if (s.gapSeconds > 0) {
+    const t = Math.min(MAX_SESSION_SECONDS, s.totalSeconds + s.gapSeconds);
+    s.totalSeconds = t; s.baseSeconds = t; s.gapSeconds = 0; s.updatedAt = nowMs();
+    save(s);
+  }
+}
+export function dismissGap(): void { save({ ...state, gapSeconds: 0, updatedAt: nowMs() }); }
 
 export function discard(): void { save(fresh()); }
 

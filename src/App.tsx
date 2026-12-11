@@ -3,7 +3,7 @@ import { Play, Pause, Trophy, Clock, LogOut, Users, Plus, LogIn, Copy, XCircle, 
 import { supabase, isSupabaseConfigured } from './lib/supabase';
 import { useStore, flushPendingChunks, queuePendingChunk, pendingSecondsFor, pendingSecondsSince } from './store/useStore';
 import * as T from './lib/timer';
-import { connectLive, disconnectLive, publishMe, subscribeLive, liveExtra, isFresh, type LivePeer } from './lib/live';
+import { connectLive, disconnectLive, scheduleDisconnect, publishMe, subscribeLive, liveExtra, isFresh, type LivePeer } from './lib/live';
 import { clsx } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 import { motion, AnimatePresence, useMotionValue, useTransform, animate } from 'framer-motion';
@@ -195,7 +195,7 @@ export default function App() {
   useEffect(() => {
     if (!user?.squad_id || !user.id) { disconnectLive(); return; }
     connectLive(user.squad_id, user.id, isSupabaseConfigured ? supabase : null);
-    return () => { disconnectLive(); };
+    return () => { scheduleDisconnect(); };
   }, [user?.squad_id, user?.id]);
 
   // Публикуем только факт состояния (идёт / не идёт + секунды, которых ещё нет на сервере).
@@ -263,11 +263,15 @@ export default function App() {
   }, [unsynced, isRunning, user?.id]);
 
   // Таймер был остановлен автоматически (страница была мертва): закрываем сессию и объясняем почему.
+  // Страница была мертва при запущенном таймере. Достоверную часть сохраняем сразу,
+  // а «серую» (пока страницы не было) засчитываем только по решению пользователя — ничего не теряется и не берётся из воздуха.
+  const gapPrompt = snap.autoStopped && !snap.isRunning && snap.gapSeconds >= 60
+    ? { kept: Math.floor(T.elapsedSeconds(snap)), gap: snap.gapSeconds } : null;
   useEffect(() => {
     if (!snap.autoStopped || snap.isRunning || !user) return;
-    const total = Math.floor(T.elapsedSeconds(snap));
-    if (total < 1) { T.discard(); return; }
-    setNotice(`Таймер остановлен: приложение было закрыто или «уснуло». Засчитано ${fmtShort(total)}, время вне приложения не считается.`);
+    const kept = Math.floor(T.elapsedSeconds(snap));
+    if (snap.gapSeconds >= 60) { if (kept >= 1) commitAndSend(false); return; }
+    if (kept < 1) { T.discard(); return; }
     commitAndSend(true);
   }, [snap.autoStopped, snap.isRunning, user?.id]);
 
@@ -329,6 +333,7 @@ export default function App() {
   }, []);
 
   const handleToggle = () => {
+    if (gapPrompt) return;   // сначала решение по «пропавшему» времени
     if (isRunning) {
       T.halt();
       commitAndSend(true);
@@ -525,6 +530,19 @@ export default function App() {
           <XCircle size={14} /> Покинуть сквад
         </button>
       </div>
+
+      {gapPrompt && (
+        <div className="msg-note w-full max-w-md mb-2 flex flex-col gap-2">
+          <span>
+            Таймер шёл, пока приложение было закрыто или «спало»: {fmtShort(gapPrompt.gap)}. Достоверно засчитано {fmtShort(gapPrompt.kept)}.
+            Ты занимался всё это время?
+          </span>
+          <div className="flex gap-2">
+            <button onClick={() => { T.acceptGap(); commitAndSend(true); }} className="glass-raised px-3 py-1.5 rounded-lg text-[12px]">Да, засчитать {fmtShort(gapPrompt.gap)}</button>
+            <button onClick={() => { T.dismissGap(); commitAndSend(true); }} className="glass-raised px-3 py-1.5 rounded-lg text-[12px]">Нет</button>
+          </div>
+        </div>
+      )}
 
       {notice && (
         <div className="msg-note w-full max-w-md mb-2 flex items-center justify-between gap-3">

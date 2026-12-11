@@ -335,10 +335,25 @@ export const useStore = create<StoreState>()(
               ...(withStart ? { p_started_at: new Date(sessionStartMs(item)).toISOString() } : {}),
             }),
           );
+          // Старая серверная функция режет приращение до ~10 секунд и ЗАКРЫВАЕТ сессию — остаток пропадает.
+          // Поэтому «старые» сессии (старше 30 минут) без p_started_at не отправляем вообще, а держим в очереди.
+          const isOld = Date.now() - sessionStartMs(item) > 30 * 60_000;
+          const oldServerMsg = 'Сервер ещё не обновлён (нужна миграция sync_study_time) — накопленное время сохранено на устройстве и отправится после обновления.';
+          if (!supportsStartedAt && isOld) {
+            lastFailure = 'rejected';
+            patchPending(user.id, sessionKey, { retryAt: Date.now() + 5 * 60_000 });
+            set({ syncError: oldServerMsg });
+            return false;
+          }
           let res = await callRpc(supportsStartedAt);
-          // Сервер ещё не обновлён (старая функция без p_started_at) — работаем по-старому
           if (res.error && supportsStartedAt && /could not find the function|PGRST202/i.test(`${res.error.message} ${res.error.code ?? ''}`)) {
             supportsStartedAt = false;
+            if (isOld) {
+              lastFailure = 'rejected';
+              patchPending(user.id, sessionKey, { retryAt: Date.now() + 5 * 60_000 });
+              set({ syncError: oldServerMsg });
+              return false;
+            }
             res = await callRpc(false);
           }
           if (res.error) throw new Error(res.error.message ?? String(res.error));
@@ -387,15 +402,12 @@ export const useStore = create<StoreState>()(
           } else {
             // Сервер отклонил запрос (400 и т.п.). Не долбим его вечно: бэкофф, а после 5 отказов — убираем запись.
             lastFailure = 'rejected';
+            // Записи НИКОГДА не выбрасываем сами (раньше после 5 отказов удаляли — можно было потерять время
+            // из-за непонятной ошибки). Только растущий бэкофф до 10 минут.
             const cur = getPendingFor(user.id).find((p) => p.sessionKey === sessionKey);
             const fails = (cur?.fails ?? 0) + 1;
-            if (fails >= 5) {
-              dropSessionByKey(user.id, sessionKey);
-              set({ syncError: `Сервер отклонил одну из сессий (${msg.slice(0, 80)}) — она удалена с устройства.` });
-            } else {
-              patchPending(user.id, sessionKey, { fails, retryAt: Date.now() + 30_000 * fails });
-              set({ syncError: 'Время пока не отправилось — оно сохранено на устройстве и уйдёт автоматически.' });
-            }
+            patchPending(user.id, sessionKey, { fails, retryAt: Date.now() + Math.min(600_000, 30_000 * fails) });
+            set({ syncError: `Сервер отклонил отправку (${msg.slice(0, 80)}). Время сохранено на устройстве, повторим позже.` });
           }
           return false;
         } finally {
