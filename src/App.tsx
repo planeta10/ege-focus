@@ -270,7 +270,9 @@ export default function App() {
   useEffect(() => {
     if (!snap.autoStopped || snap.isRunning || !user) return;
     const kept = Math.floor(T.elapsedSeconds(snap));
-    if (snap.gapSeconds >= 60) { if (kept >= 1) commitAndSend(false); return; }
+    // Пока вопрос не отвечен — ничего не отправляем: промежуточная отправка сдвигала на сервере last_chunk_at,
+    // и последующие «29 минут» упирались в лимит «реальное время с последней отправки» → засчитывалась 1 минута.
+    if (snap.gapSeconds >= 60) return;
     if (kept < 1) { T.discard(); return; }
     commitAndSend(true);
   }, [snap.autoStopped, snap.isRunning, user?.id]);
@@ -344,6 +346,7 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
+    if (gapPrompt) return;   // сначала решение по «пропавшему» времени, иначе оно потеряется
     if (user && T.getSnapshot().sessionKey) {
       T.halt();
       const done = commitAndSend(true);

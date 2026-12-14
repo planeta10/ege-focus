@@ -575,11 +575,14 @@ export async function flushPendingChunks(force = false): Promise<void> {
   if (flushing) return;
   const { user, token, syncTime } = useStore.getState();
   if (!user || !token) return;
-  const activeKey = T.getSnapshot().sessionKey;
+  const tSnap = T.getSnapshot();
+  const activeKey = tSnap.sessionKey;
+  const holdKey = tSnap.gapSeconds > 0 ? tSnap.sessionKey : null;   // ждём решения пользователя про «серое» время
   reapAbandoned(user.id, activeKey);
   const now = Date.now();
   // Сначала финальные: они закрывают сессии на сервере и освобождают лимит.
   const mine = getPendingFor(user.id)
+    .filter((p) => p.sessionKey !== holdKey)
     .filter((p) => force || !p.retryAt || p.retryAt <= now)
     .filter((p) => p.final || p.sessionKey !== activeKey || p.total - p.sent >= ACTIVE_MIN_DELTA || force)
     .sort((a, b) => Number(b.final) - Number(a.final) || a.at - b.at);
